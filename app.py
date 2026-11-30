@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -28,6 +29,47 @@ st.set_page_config(
 ROS_URL = "https://www.ros.ie/customs-roro-control-web/ros/freight/lookup"
 WATCHLIST_FILE = "watchlist.json"
 DUBLIN_TZ = ZoneInfo("Europe/Dublin")
+
+
+# ============================================================
+# GOOGLE CHAT NOTIFICATION HELPER
+# ============================================================
+
+def get_webhook_url():
+    """Retrieve the Google Chat webhook from Streamlit secrets or environment."""
+    try:
+        if "GOOGLE_CHAT_WEBHOOK" in st.secrets:
+            return str(st.secrets["GOOGLE_CHAT_WEBHOOK"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("GOOGLE_CHAT_WEBHOOK", "").strip()
+
+
+def send_google_chat_alert(trailer, pbn, status_text, subtitle="✅ Unit cleared."):
+    """Send a formatted clearance or removal alert to Google Chat."""
+    webhook_url = get_webhook_url()
+
+    if not webhook_url:
+        st.warning("⚠️ Google Chat webhook is not configured in Streamlit Secrets.")
+        return False
+
+    message = {
+        "text": (
+            "🟢 *PBN CLEARANCE ALERT*\n\n"
+            f"🚛 *Trailer / Reg:* {trailer}\n"
+            f"📄 *PBN:* {pbn}\n"
+            f"📍 *Status:* *{status_text}*\n\n"
+            f"{subtitle}"
+        )
+    }
+
+    try:
+        response = requests.post(webhook_url, json=message, timeout=15)
+        response.raise_for_status()
+        return True
+    except Exception as e:
+        st.error(f"Google Chat alert failed: {e}")
+        return False
 
 
 # ============================================================
@@ -130,12 +172,12 @@ def save_data(data):
         return False
 
 
-def auto_add_customs_calls(results):
+def sync_watchlist_from_results(results):
     """
-    Automatically add PBNs returning CALL TO CUSTOMS
-    to the live GitHub watchlist.
-
-    Existing PBNs are not duplicated.
+    1. Automatically add PBNs returning CALL TO CUSTOMS to the GitHub watchlist.
+    2. For any PBN returning EXIT THE PORT:
+       - Send a Google Chat clearance alert immediately (whether on watchlist or not).
+       - If it was on the active watchlist, remove it from GitHub.
     """
 
     customs_results = [
@@ -143,50 +185,79 @@ def auto_add_customs_calls(results):
         if result.get("Status") == "🛑 CALL TO CUSTOMS"
     ]
 
+    cleared_results = [
+        result for result in results
+        if result.get("Status") == "✅ EXIT THE PORT"
+    ]
+
     outcomes = {}
 
-    if not customs_results:
+    if not customs_results and not cleared_results:
         return outcomes
 
     repo = get_repo()
+    watchlist = []
+    file_data = None
 
-    if not repo:
-        for result in customs_results:
-            pbn = str(result.get("PBN ID", "")).strip().upper()
-            outcomes[pbn] = "⚠️ GitHub unavailable — not added"
+    if repo:
+        try:
+            file_data = repo.get_contents(WATCHLIST_FILE, ref="main")
+            watchlist = json.loads(file_data.decoded_content.decode("utf-8"))
+            if not isinstance(watchlist, list):
+                watchlist = []
+        except Exception as e:
+            st.error(f"Could not read GitHub watchlist: {e}")
+    else:
+        watchlist = load_data()
 
-        return outcomes
-
-    try:
-        file_data = repo.get_contents(
-            WATCHLIST_FILE,
-            ref="main"
-        )
-
-        watchlist = json.loads(
-            file_data.decoded_content.decode("utf-8")
-        )
-
-        if not isinstance(watchlist, list):
-            raise ValueError("Watchlist must be a JSON list.")
-
-    except Exception as e:
-        st.error(f"Could not read GitHub watchlist: {e}")
-
-        for result in customs_results:
-            pbn = str(result.get("PBN ID", "")).strip().upper()
-            outcomes[pbn] = "⚠️ Could not read watchlist"
-
-        return outcomes
-
-    existing_pbns = {
-        str(item.get("pbn", "")).strip().upper()
+    existing_by_pbn = {
+        str(item.get("pbn", "")).strip().upper(): item
         for item in watchlist
         if isinstance(item, dict)
     }
 
-    additions = []
+    updated_watchlist = list(watchlist)
+    changed = False
 
+    # 1. Handle all EXIT THE PORT results
+    cleared_pbns_to_remove = set()
+    for result in cleared_results:
+        pbn = str(result.get("PBN ID", "")).strip().upper()
+        if not pbn:
+            continue
+
+        was_on_watchlist = pbn in existing_by_pbn
+        trailer = str(result.get("Trailer", "Unknown")).strip()
+
+        if (not trailer or trailer == "Unknown") and was_on_watchlist:
+            trailer = str(existing_by_pbn[pbn].get("trailer", "Unknown")).strip() or "Unknown"
+
+        if was_on_watchlist:
+            cleared_pbns_to_remove.add(pbn)
+            send_google_chat_alert(
+                trailer,
+                pbn,
+                "EXIT THE PORT",
+                "✅ Unit cleared and removed from active watchlist."
+            )
+            outcomes[pbn] = "🟢 Cleared — Removed from watchlist & alerted"
+            changed = True
+        else:
+            send_google_chat_alert(
+                trailer,
+                pbn,
+                "EXIT THE PORT",
+                "✅ Unit cleared on manual check."
+            )
+            outcomes[pbn] = "🟢 Cleared — Alerted on Chat"
+
+    if cleared_pbns_to_remove:
+        updated_watchlist = [
+            item for item in updated_watchlist
+            if str(item.get("pbn", "")).strip().upper() not in cleared_pbns_to_remove
+        ]
+
+    # 2. Add new CALL TO CUSTOMS PBNs
     for result in customs_results:
         pbn = str(result.get("PBN ID", "")).strip().upper()
         trailer = (
@@ -197,49 +268,38 @@ def auto_add_customs_calls(results):
         if not pbn:
             outcomes[pbn] = "⚠️ Missing PBN — not added"
 
-        elif pbn in existing_pbns:
+        elif pbn in existing_by_pbn:
             outcomes[pbn] = "👁️ Already on watchlist"
 
         else:
-            additions.append({
+            new_item = {
                 "pbn": pbn,
                 "trailer": trailer,
                 "added_at": datetime.now(DUBLIN_TZ).strftime(
                     "%d/%m/%Y %H:%M:%S"
                 )
-            })
+            }
+            updated_watchlist.append(new_item)
+            existing_by_pbn[pbn] = new_item
+            outcomes[pbn] = "🟠 Called to customs — Added to watchlist"
+            changed = True
 
-            existing_pbns.add(pbn)
-
-            outcomes[pbn] = (
-                "🟠 Called to customs — Added to watchlist"
-            )
-
-    if additions:
-        updated_watchlist = watchlist + additions
-
-        try:
-            repo.update_file(
-                path=WATCHLIST_FILE,
-                message="Automatically add customs-called PBNs",
-                content=json.dumps(updated_watchlist, indent=2),
-                sha=file_data.sha,
-                branch="main"
-            )
-
-            # Update the local copy after GitHub confirms the save.
-            with open(WATCHLIST_FILE, "w", encoding="utf-8") as f:
-                json.dump(updated_watchlist, f, indent=2)
-
-        except Exception as e:
-            st.error(
-                f"GitHub could not save the watchlist update: {e}"
-            )
-
-            for item in additions:
-                outcomes[item["pbn"]] = (
-                    "⚠️ Save failed — check GitHub watchlist"
+    if changed:
+        if repo and file_data:
+            try:
+                repo.update_file(
+                    path=WATCHLIST_FILE,
+                    message="Sync watchlist from batch check",
+                    content=json.dumps(updated_watchlist, indent=2),
+                    sha=file_data.sha,
+                    branch="main"
                 )
+                with open(WATCHLIST_FILE, "w", encoding="utf-8") as f:
+                    json.dump(updated_watchlist, f, indent=2)
+            except Exception as e:
+                st.error(f"GitHub could not save the watchlist update: {e}")
+        else:
+            save_data(updated_watchlist)
 
     return outcomes
 
@@ -520,7 +580,7 @@ def determine_status(page_text):
     if "CALL TO CUSTOMS" in text or "ORANGE" in text:
         return "🛑 CALL TO CUSTOMS"
 
-    if "EXIT THE PORT" in text:
+    if "EXIT THE PORT" in text or "EXIT PORT" in text:
         return "✅ EXIT THE PORT"
 
     if "NOT READY" in text:
@@ -594,7 +654,6 @@ def broadcast_watchlist_to_hub(items):
         pbn = str(item.get("pbn", "N/A")).strip()
         added_at = str(item.get("added_at", "")).strip()
 
-        # Format time cleanly for the hub badge (extract HH:MM if full timestamp is present)
         short_time = added_at
         if " " in added_at:
             parts = added_at.split(" ")
@@ -634,9 +693,11 @@ st.write(
     "since their scheduled Intermodal Departure."
 )
 
+chat_status = "🟢 Chat Alerts Ready" if get_webhook_url() else "🔴 Chat Webhook Missing"
 st.caption(
     "Revenue Customs Channel Lookup • "
-    f"{datetime.now(DUBLIN_TZ).strftime('%d/%m/%Y %H:%M:%S %Z')}"
+    f"{datetime.now(DUBLIN_TZ).strftime('%d/%m/%Y %H:%M:%S %Z')} • "
+    f"{chat_status}"
 )
 
 
@@ -773,8 +834,8 @@ if st.button(
                     (idx + 1) / len(pbn_list)
                 )
 
-            # Automatically add customs-called PBNs.
-            outcomes = auto_add_customs_calls(results)
+            # Sync additions (CALL TO CUSTOMS) and removals/alerts (EXIT THE PORT)
+            outcomes = sync_watchlist_from_results(results)
 
             # Include watchlist status in each results row.
             for result in results:
@@ -796,15 +857,24 @@ if st.button(
 
             added_count = sum(
                 1 for outcome in outcomes.values()
-                if outcome == (
-                    "🟠 Called to customs — Added to watchlist"
-                )
+                if "Added to watchlist" in outcome
+            )
+
+            cleared_count = sum(
+                1 for outcome in outcomes.values()
+                if "Cleared" in outcome
             )
 
             if added_count:
                 st.success(
                     f"{added_count} PBN(s) automatically "
                     "added to the watchlist."
+                )
+
+            if cleared_count:
+                st.success(
+                    f"{cleared_count} cleared PBN(s) alerted on Google Chat "
+                    "and removed from the watchlist if present."
                 )
 
         except Exception as e:
@@ -922,6 +992,12 @@ else:
                 ]
 
                 if save_data(latest_items):
+                    send_google_chat_alert(
+                        trailer,
+                        pbn,
+                        "MANUALLY REMOVED",
+                        "✅ Unit removed from active watchlist."
+                    )
                     st.rerun()
 
 
