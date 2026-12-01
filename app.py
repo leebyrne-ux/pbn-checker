@@ -175,9 +175,9 @@ def save_data(data):
 def sync_watchlist_from_results(results):
     """
     1. Automatically add PBNs returning CALL TO CUSTOMS to the GitHub watchlist.
-    2. For any PBN returning EXIT THE PORT:
-       - Send a Google Chat clearance alert immediately (whether on watchlist or not).
-       - If it was on the active watchlist, remove it from GitHub.
+    2. For PBNs returning EXIT THE PORT:
+       - ONLY remove and alert on Google Chat if the PBN was already on the watchlist.
+       - Ignore first-time checks that are already clear.
     """
 
     customs_results = [
@@ -219,20 +219,18 @@ def sync_watchlist_from_results(results):
     updated_watchlist = list(watchlist)
     changed = False
 
-    # 1. Handle all EXIT THE PORT results
+    # 1. Handle EXIT THE PORT results (ONLY if already on the active watchlist)
     cleared_pbns_to_remove = set()
     for result in cleared_results:
         pbn = str(result.get("PBN ID", "")).strip().upper()
         if not pbn:
             continue
 
-        was_on_watchlist = pbn in existing_by_pbn
-        trailer = str(result.get("Trailer", "Unknown")).strip()
+        if pbn in existing_by_pbn:
+            trailer = str(result.get("Trailer", "Unknown")).strip()
+            if not trailer or trailer == "Unknown":
+                trailer = str(existing_by_pbn[pbn].get("trailer", "Unknown")).strip() or "Unknown"
 
-        if (not trailer or trailer == "Unknown") and was_on_watchlist:
-            trailer = str(existing_by_pbn[pbn].get("trailer", "Unknown")).strip() or "Unknown"
-
-        if was_on_watchlist:
             cleared_pbns_to_remove.add(pbn)
             send_google_chat_alert(
                 trailer,
@@ -243,13 +241,7 @@ def sync_watchlist_from_results(results):
             outcomes[pbn] = "🟢 Cleared — Removed from watchlist & alerted"
             changed = True
         else:
-            send_google_chat_alert(
-                trailer,
-                pbn,
-                "EXIT THE PORT",
-                "✅ Unit cleared on manual check."
-            )
-            outcomes[pbn] = "🟢 Cleared — Alerted on Chat"
+            outcomes[pbn] = "✅ Clear (not on watchlist)"
 
     if cleared_pbns_to_remove:
         updated_watchlist = [
@@ -356,7 +348,6 @@ def get_eligible_pbns_from_excel(uploaded_file):
             f"Could not read this Excel file: {e}"
         ) from e
 
-    # Ignore leading/trailing spaces in column headings.
     dataframe.columns = [
         str(column).strip()
         for column in dataframe.columns
@@ -862,7 +853,7 @@ if st.button(
 
             cleared_count = sum(
                 1 for outcome in outcomes.values()
-                if "Cleared" in outcome
+                if "Removed from watchlist" in outcome
             )
 
             if added_count:
@@ -873,8 +864,8 @@ if st.button(
 
             if cleared_count:
                 st.success(
-                    f"{cleared_count} cleared PBN(s) alerted on Google Chat "
-                    "and removed from the watchlist if present."
+                    f"{cleared_count} watchlist PBN(s) cleared, removed from "
+                    "the watchlist, and alerted on Google Chat."
                 )
 
         except Exception as e:
