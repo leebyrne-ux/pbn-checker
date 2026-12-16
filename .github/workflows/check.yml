@@ -1,0 +1,43 @@
+name: PBN Watchlist Checker
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'  # Runs every 15 minutes
+  workflow_dispatch:        # Manual trigger button
+
+jobs:
+  check-watchlist:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Keep Streamlit App Awake
+        if: ${{ secrets.STREAMLIT_APP_URL != '' }}
+        run: |
+          curl -s -o /dev/null -w "Main page HTTP: %{http_code}\n" "${{ secrets.STREAMLIT_APP_URL }}" || true
+          curl -s -o /dev/null -w "Health check HTTP: %{http_code}\n" "${{ secrets.STREAMLIT_APP_URL }}/_stcore/health" || true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Google Chrome & Dependencies
+        run: |
+          sudo apt-get update
+          wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
+          pip install selenium requests
+
+      - name: Run Watcher Script
+        env:
+          GOOGLE_CHAT_WEBHOOK: ${{ secrets.GOOGLE_CHAT_WEBHOOK }}
+        run: python watcher.py
+
+      - name: Auto-commit watchlist changes
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "Auto-update watchlist after check"
+          file_pattern: "watchlist.json"
